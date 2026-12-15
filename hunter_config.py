@@ -26,6 +26,14 @@ if os.path.exists(env_file):
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 DEFAULT_CHAT_ID = int(os.getenv("DEFAULT_CHAT_ID") or "8403291265")
 
+# 1b. WAJIB JOIN CHANNEL (FORCE SUBSCRIBE)
+_raw_channel_id = os.getenv("REQUIRED_CHANNEL_ID", "@claudepro7days").strip()
+if _raw_channel_id.lstrip("-").isdigit():
+    REQUIRED_CHANNEL_ID = int(_raw_channel_id)
+else:
+    REQUIRED_CHANNEL_ID = _raw_channel_id
+REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", "https://t.me/claudepro7days").strip()
+
 # 2. INTERVAL POLLING (DETIK)
 INTERVAL_REDDIT = 10
 INTERVAL_TELEGRAM = 12

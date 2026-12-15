@@ -3,7 +3,6 @@ import html
 import logging
 import os
 import sys
-import time
 from datetime import datetime
 import requests
 
@@ -20,9 +19,21 @@ from telegram.ext import (
     Application,
 )
 
-from hunter_config import TELEGRAM_BOT_TOKEN, DEFAULT_CHAT_ID
+from hunter_config import (
+    TELEGRAM_BOT_TOKEN,
+    DEFAULT_CHAT_ID,
+    REQUIRED_CHANNEL_ID,
+    REQUIRED_CHANNEL_URL,
+)
 from database import HunterDatabase
-from notifier import send_referral_alert, build_alert_message, build_inline_keyboard, format_time_diff, parse_datetime
+from notifier import (
+    build_alert_message,
+    build_inline_keyboard,
+    check_channel_membership,
+    format_time_diff,
+    get_join_channel_keyboard,
+    parse_datetime,
+)
 from scrapers.reddit_worker import RedditWorker
 from scrapers.telegram_worker import TelegramChannelWorker
 from scrapers.hn_worker import HackerNewsWorker
@@ -30,7 +41,6 @@ from scrapers.github_worker import GitHubWorker
 from scrapers.claudecoupons_worker import ClaudeCouponsWorker
 from scrapers.wayback_worker import WaybackWorker
 from scrapers.note_worker import NoteWorker
-from scrapers.gemini_worker import GeminiWorker
 
 if sys.platform == "win32":
     try:
@@ -48,33 +58,65 @@ db = HunterDatabase()
 START_TIME = datetime.now()
 workers = []
 
+CHANNEL_DISPLAY = html.escape(str(REQUIRED_CHANNEL_ID))
+
+def get_join_prompt_text() -> str:
+    """Pesan wajib join channel sebelum menggunakan bot."""
+    return (
+        "🔒 <b>Akses Terkunci — Wajib Join Channel</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"Untuk menggunakan bot ini dan menerima notifikasi update link <b>Claude Pro</b> otomatis, "
+        f"kamu wajib bergabung ke channel resmi kami terlebih dahulu:\n\n"
+        f"📢 Channel : <b>{CHANNEL_DISPLAY}</b>\n"
+        f"🔗 Link    : {html.escape(REQUIRED_CHANNEL_URL)}\n\n"
+        "Setelah bergabung, klik tombol <b>\"✅ Saya Sudah Join\"</b> di bawah untuk verifikasi."
+    )
+
 def get_main_menu_keyboard() -> InlineKeyboardMarkup:
     """Menu tombol interaktif utama."""
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("📜 5 Link Claude Terbaru", callback_data="btn_history_claude"),
-            InlineKeyboardButton("💎 Link Gemini Terbaru", callback_data="btn_history_gemini")
+            InlineKeyboardButton("📜 5 Link Claude Terbaru", callback_data="btn_history_claude")
         ],
         [
             InlineKeyboardButton("📊 Cek Status & Statistik", callback_data="btn_status"),
             InlineKeyboardButton("🧪 Tes Notifikasi", callback_data="btn_test")
         ],
         [
+            InlineKeyboardButton("📢 Channel Resmi", url=REQUIRED_CHANNEL_URL),
             InlineKeyboardButton("🔄 Refresh Menu", callback_data="btn_refresh")
         ]
     ])
 
+def build_welcome_text(first_name: str) -> str:
+    safe_name = html.escape(first_name or "Kawan")
+    return (
+        f"👋 <b>Halo, {safe_name}! Selamat Datang di Yokgas Hunter Bot!</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "🤖 Bot ini beroperasi <b>24 Jam Non-Stop</b> memantau dan memburu link referral <b>Claude Pro</b> secara live:\n\n"
+        "🎁 <b>Claude Pro 7-Day Free Guest Pass</b>\n"
+        "   • Trial resmi Claude Pro dari Anthropic (<code>claude.ai/referral/...</code>)\n"
+        "   • Dipantau real-time 24 jam non-stop dari berbagai sumber publik\n\n"
+        f"📢 <b>Channel Wajib:</b> {CHANNEL_DISPLAY}\n"
+        "✅ <b>Status Kamu:</b> <code>Terverifikasi & Aktif Menerima Notifikasi</code>\n"
+        "🔔 <i>Setiap kali ada link baru, bot akan LANGSUNG mengirimkannya ke chat ini agar kamu bisa 1-klik klaim sebelum kuotanya hangus!</i>\n\n"
+        "👇 <b>Silakan pilih menu di bawah:</b>"
+    )
+
 def format_history_text(limit: int = 5) -> tuple[str, InlineKeyboardMarkup]:
-    """Menyusun teks rekapan 5 link Claude referral terbaru."""
+    """Menyusun teks rekapan 5 link Claude referral terbaru (tanpa info pengirim/sumber)."""
     recents = db.get_recent_referrals(limit=limit)
     if not recents:
         return (
             "🕒 <b>REKAPAN LINK REFERRAL CLAUDE PRO</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             "Belum ada link Claude yang tersimpan di sesi database ini.\n"
-            "Scraper sedang memantau secara live di Reddit, Telegram, GitHub, HN, ClaudeCoupons, Wayback Machine, & note.com 24/7.\n"
+            "Scraper sedang memantau secara live 24/7.\n"
             "Begitu link pertama muncul, bot akan langsung kirim ke sini!",
-            InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh History", callback_data="btn_history_claude")]])
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Refresh History", callback_data="btn_history_claude")],
+                [InlineKeyboardButton("🔙 Menu Utama", callback_data="btn_refresh")]
+            ])
         )
 
     lines = [
@@ -88,18 +130,15 @@ def format_history_text(limit: int = 5) -> tuple[str, InlineKeyboardMarkup]:
         dt = parse_datetime(r.get("discovered_at"))
         dt_str = dt.strftime("%d %b %Y, %H:%M:%S WIB") if dt else "Baru saja"
         time_ago = format_time_diff(r.get("discovered_at"))
-        code = r.get("code", "")
-        author = html.escape(str(r.get("author", "Anon")).lstrip("@"))
-        source = html.escape(str(r.get("source", "Web")))
-        url = r.get("url", f"https://claude.ai/referral/{code}")
+        code = html.escape(str(r.get("code", "")))
+        url = r.get("url", f"https://claude.ai/referral/{r.get('code', '')}")
 
         lines.append(
             f"<b>{idx}. 🎁 Claude Pro 7-Day Guest Pass</b>\n"
-            f"   🔗 Kode : <code>{code}</code>\n"
-            f"   👤 Sumber: @{author} · <code>[{source}]</code>\n"
+            f"   🔗 Kode  : <code>{code}</code>\n"
             f"   ⏱ Waktu : <b>{dt_str}</b> <i>({time_ago})</i>\n"
         )
-        buttons.append([InlineKeyboardButton(f"⚡ Klaim Link #{idx} ({code[:10]}...)", url=url)])
+        buttons.append([InlineKeyboardButton(f"⚡ Klaim Link #{idx} ({str(r.get('code', ''))[:10]}...)", url=url)])
 
     buttons.append([InlineKeyboardButton("🔄 Refresh History", callback_data="btn_history_claude")])
     buttons.append([InlineKeyboardButton("🔙 Menu Utama", callback_data="btn_refresh")])
@@ -107,68 +146,87 @@ def format_history_text(limit: int = 5) -> tuple[str, InlineKeyboardMarkup]:
     text = "\n".join(lines) + "\n💡 <i>Klik tombol di atas untuk langsung klaim sebelum kuotanya hangus!</i>"
     return text, InlineKeyboardMarkup(buttons)
 
-def format_gemini_history_text(limit: int = 5) -> tuple[str, InlineKeyboardMarkup]:
-    """Menyusun teks rekapan link Gemini Pro 18 bulan."""
-    gemini_links = db.get_recent_gemini_links(limit=limit)
-    if not gemini_links:
-        return (
-            "💎 <b>REKAPAN LINK GOOGLE GEMINI PRO 18 BULAN</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "Belum ada link Gemini yang tembus di sesi ini.\n"
-            "Scanner sedang memindai 15 panel Firebase & meneruskan SMS OTP secara real-time non-stop 24 jam.\n"
-            "Begitu link aktivasi didapatkan, bot akan langsung mengirimkannya ke sini!",
-            InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="btn_history_gemini")]])
-        )
+def build_status_text() -> str:
+    stats = db.get_stats()
+    uptime = str(datetime.now() - START_TIME).split(".")[0]
+    return (
+        "📊 <b>STATISTIK & MONITORING YOKGAS BOT</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏱ <b>Uptime:</b> {uptime}\n"
+        f"👥 <b>Total Subscriber Aktif:</b> {stats['active_subscribers']} user\n"
+        f"🎯 <b>Total Link Claude Ditemukan:</b> {stats['total_referrals']} link\n"
+        f"📢 <b>Channel Wajib:</b> {CHANNEL_DISPLAY}\n\n"
+        "🟢 <b>Status Sistem:</b> 7 Mesin Scraper Claude Aktif 24/7 Non-Stop"
+    )
 
-    lines = [
-        "💎 <b>REKAPAN LINK GOOGLE GEMINI PRO 18 BULAN</b>",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━",
-        "<i>(Hasil tembus scanning panel Jio & OTP Forwarder)</i>\n"
-    ]
-    buttons = []
-    for idx, g in enumerate(gemini_links, start=1):
-        dt = parse_datetime(g.get("discovered_at"))
-        dt_str = dt.strftime("%d %b %Y, %H:%M:%S WIB") if dt else "Baru saja"
-        time_ago = format_time_diff(g.get("discovered_at"))
-        ending = g.get("mobile_ending", "????")
-        url = g.get("url", "")
-        lines.append(
-            f"<b>{idx}. 💎 Gemini Pro 18 Bulan</b>\n"
-            f"   📱 Device Ending: <code>{ending}</code>\n"
-            f"   ⏱ Waktu Dapat   : <b>{dt_str}</b> <i>({time_ago})</i>\n"
-        )
-        buttons.append([InlineKeyboardButton(f"⚡ Klaim Gemini #{idx}", url=url)])
+async def ensure_joined_or_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE, from_callback: bool = False) -> bool:
+    """Pastikan user sudah join channel wajib sebelum akses command/menu/notifikasi."""
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat:
+        return False
 
-    buttons.append([InlineKeyboardButton("🔄 Refresh", callback_data="btn_history_gemini")])
-    buttons.append([InlineKeyboardButton("🔙 Menu Utama", callback_data="btn_refresh")])
-    text = "\n".join(lines)
-    return text, InlineKeyboardMarkup(buttons)
+    status = await check_channel_membership(context.bot, user.id, use_cache=False)
+
+    if status is True:
+        db.add_subscriber(chat.id)
+        return True
+
+    if status is False:
+        db.remove_subscriber(chat.id)
+        prompt_text = get_join_prompt_text()
+        markup = get_join_channel_keyboard()
+        if from_callback and update.callback_query:
+            await update.callback_query.answer(
+                f"Wajib join channel {REQUIRED_CHANNEL_ID} dulu!",
+                show_alert=True
+            )
+            try:
+                await update.callback_query.edit_message_text(
+                    text=prompt_text,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    disable_web_page_preview=True
+                )
+            except Exception:
+                await update.callback_query.message.reply_text(
+                    text=prompt_text,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    disable_web_page_preview=True
+                )
+        elif update.message:
+            await update.message.reply_text(
+                text=prompt_text,
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=True
+            )
+        return False
+
+    # status is None (error API Telegram, biasanya bot belum dijadikan Admin)
+    err_text = (
+        "⚠️ <b>Verifikasi keanggotaan channel sedang gagal.</b>\n"
+        f"Pastikan bot ini sudah dijadikan <b>Admin</b> di channel {CHANNEL_DISPLAY}, lalu coba lagi."
+    )
+    if from_callback and update.callback_query:
+        await update.callback_query.answer(
+            "Gagal cek keanggotaan channel. Pastikan bot sudah menjadi Admin di channel.",
+            show_alert=True
+        )
+    elif update.message:
+        await update.message.reply_text(text=err_text, parse_mode="HTML")
+    return False
 
 # ==================== TELEGRAM COMMAND HANDLERS ====================
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handler /start untuk user publik baru & lama."""
-    chat_id = update.effective_chat.id
+    """Handler /start dan /menu dengan verifikasi wajib join channel."""
+    if not await ensure_joined_or_prompt(update, context, from_callback=False):
+        return
+
     user = update.effective_user
-    first_name = html.escape(user.first_name if user else "Kawan")
-
-    # Otomatis daftarkan user ke database subscriber publik
-    db.add_subscriber(chat_id)
-
-    welcome_text = (
-        f"👋 <b>Halo, {first_name}! Selamat Datang di Yokgas Hunter Bot!</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "🤖 Bot ini beroperasi <b>24 Jam Non-Stop</b> memantau dan memburu promo AI premium secara live:\n\n"
-        "📢 <b>Apa yang akan kamu dapatkan di sini?</b>\n"
-        "1. 🎁 <b>Claude Pro 7-Day Free Guest Pass</b>\n"
-        "   • Trial resmi Claude Pro dari Anthropic (<code>claude.ai/referral/...</code>)\n"
-        "   • Dipantau real-time dari 7 sumber (Reddit, Telegram, GitHub, HN, ClaudeCoupons, Wayback Machine, note.com)\n\n"
-        "2. 💎 <b>Google Gemini Pro 18 Bulan</b>\n"
-        "   • Hasil tembus scan 15 panel Jio & forwarder SMS India\n\n"
-        "✅ <b>Status Kamu:</b> <code>Aktif Terdaftar Sebagai Penerima Notifikasi</code>\n"
-        "🔔 <i>Setiap kali ada link baru yang tembus, bot akan LANGSUNG mengirimkannya ke chat ini secara otomatis agar kamu bisa 1-klik klaim sebelum kuotanya hangus!</i>\n\n"
-        "👇 <b>Silakan pilih menu di bawah:</b>"
-    )
+    welcome_text = build_welcome_text(user.first_name if user else "Kawan")
     await update.message.reply_text(
         welcome_text,
         parse_mode="HTML",
@@ -178,62 +236,82 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler /history untuk melihat 5 link Claude terbaru."""
-    chat_id = update.effective_chat.id
-    db.add_subscriber(chat_id)
+    if not await ensure_joined_or_prompt(update, context, from_callback=False):
+        return
+
     text, markup = format_history_text(limit=5)
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
 
-async def cmd_gemini(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handler /gemini untuk melihat link Gemini 18 bulan terbaru."""
-    chat_id = update.effective_chat.id
-    db.add_subscriber(chat_id)
-    text, markup = format_gemini_history_text(limit=5)
-    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handler /status untuk melihat kondisi scanner dan subscriber publik."""
-    chat_id = update.effective_chat.id
-    db.add_subscriber(chat_id)
-    stats = db.get_stats()
-    uptime = str(datetime.now() - START_TIME).split(".")[0]
-    sources_str = "\n".join([f"  • {k}: <b>{v}</b> link" for k, v in stats["by_source"].items()]) or "  • Belum ada link baru"
+    """Handler /status untuk melihat kondisi scanner dan subscriber aktif."""
+    if not await ensure_joined_or_prompt(update, context, from_callback=False):
+        return
 
-    text = (
-        "📊 <b>STATISTIK & MONITORING YOKGAS BOT</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"⏱ <b>Uptime:</b> {uptime}\n"
-        f"👥 <b>Total Subscriber Publik:</b> {stats['active_subscribers']} user\n"
-        f"🎯 <b>Total Link Claude Ditemukan:</b> {stats['total_referrals']} link\n"
-        f"💎 <b>Total Link Gemini Ditemukan:</b> {stats.get('total_gemini', 0)} link\n\n"
-        f"<b>Rincian Sumber Claude:</b>\n{sources_str}\n\n"
-        "🟢 <b>Status Sistem:</b> 8 Mesin Scraper Aktif 24/7 Non-Stop\n"
-        "<i>(Reddit, Telegram, HackerNews, GitHub, ClaudeCoupons, Wayback Machine, note.com, dan Jio Gemini Panels)</i>"
-    )
-    await update.message.reply_text(text, parse_mode="HTML", reply_markup=get_main_menu_keyboard())
+    await update.message.reply_text(build_status_text(), parse_mode="HTML", reply_markup=get_main_menu_keyboard())
 
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler /test untuk melihat contoh tampilan notifikasi."""
+    if not await ensure_joined_or_prompt(update, context, from_callback=False):
+        return
+
     sample_code = "demo_SAMPLE7dayPASS"
     sample_url = f"https://claude.ai/referral/{sample_code}"
     alert_text = build_alert_message(
         code=sample_code,
-        source="Reddit r/ClaudeAI (Demo)",
-        author="@DemoUser",
-        snippet="Here is my Claude Pro guest pass trial link for anyone interested!",
         discovered_at=datetime.now(),
         target_name="Claude",
         url=sample_url
     )
-    markup = build_inline_keyboard(sample_url, "https://reddit.com")
+    markup = build_inline_keyboard(sample_url)
     await update.message.reply_text(text=alert_text, parse_mode="HTML", reply_markup=markup)
 
 async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler callback inline keyboard."""
     query = update.callback_query
-    await query.answer()
+    if not query or not query.from_user or not query.message:
+        return
+
     data = query.data
+    user_id = query.from_user.id
     chat_id = query.message.chat_id
-    db.add_subscriber(chat_id)
+
+    if data == "btn_check_join":
+        status = await check_channel_membership(context.bot, user_id, use_cache=False)
+        if status is True:
+            db.add_subscriber(chat_id)
+            await query.answer("✅ Verifikasi berhasil! Kamu sudah bergabung.", show_alert=False)
+            welcome_text = build_welcome_text(query.from_user.first_name or "Kawan")
+            try:
+                await query.edit_message_text(
+                    text=welcome_text,
+                    parse_mode="HTML",
+                    reply_markup=get_main_menu_keyboard(),
+                    disable_web_page_preview=True
+                )
+            except Exception:
+                await query.message.reply_text(
+                    text=welcome_text,
+                    parse_mode="HTML",
+                    reply_markup=get_main_menu_keyboard(),
+                    disable_web_page_preview=True
+                )
+        elif status is False:
+            db.remove_subscriber(chat_id)
+            await query.answer(
+                f"❌ Kamu belum join channel {REQUIRED_CHANNEL_ID}. Silakan join dulu!",
+                show_alert=True
+            )
+        else:
+            await query.answer(
+                "⚠️ Gagal memverifikasi. Pastikan bot sudah menjadi Admin di channel.",
+                show_alert=True
+            )
+        return
+
+    if not await ensure_joined_or_prompt(update, context, from_callback=True):
+        return
+
+    await query.answer()
 
     if data == "btn_history_claude":
         text, markup = format_history_text(limit=5)
@@ -241,28 +319,9 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
         except Exception:
             pass
-    elif data == "btn_history_gemini":
-        text, markup = format_gemini_history_text(limit=5)
-        try:
-            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-        except Exception:
-            pass
     elif data == "btn_status":
-        stats = db.get_stats()
-        uptime = str(datetime.now() - START_TIME).split(".")[0]
-        sources_str = "\n".join([f"  • {k}: <b>{v}</b> link" for k, v in stats["by_source"].items()]) or "  • Belum ada link baru"
-        text = (
-            "📊 <b>STATISTIK & MONITORING YOKGAS BOT</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⏱ <b>Uptime:</b> {uptime}\n"
-            f"👥 <b>Total Subscriber Publik:</b> {stats['active_subscribers']} user\n"
-            f"🎯 <b>Total Link Claude:</b> {stats['total_referrals']} link\n"
-            f"💎 <b>Total Link Gemini:</b> {stats.get('total_gemini', 0)} link\n\n"
-            f"<b>Rincian Sumber Claude:</b>\n{sources_str}\n\n"
-            "🟢 <b>Status:</b> Seluruh 8 Scraper Aktif 24 Jam Non-Stop"
-        )
         try:
-            await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=get_main_menu_keyboard())
+            await query.edit_message_text(text=build_status_text(), parse_mode="HTML", reply_markup=get_main_menu_keyboard())
         except Exception:
             pass
     elif data == "btn_test":
@@ -270,28 +329,21 @@ async def on_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sample_url = f"https://claude.ai/referral/{sample_code}"
         alert_text = build_alert_message(
             code=sample_code,
-            source="Reddit r/ClaudeAI (Demo)",
-            author="@DemoUser",
-            snippet="Here is my Claude Pro guest pass trial link for anyone interested!",
             discovered_at=datetime.now(),
             target_name="Claude",
             url=sample_url
         )
-        markup = build_inline_keyboard(sample_url, "https://reddit.com")
+        markup = build_inline_keyboard(sample_url)
         await query.message.reply_text(text=alert_text, parse_mode="HTML", reply_markup=markup)
     elif data == "btn_refresh":
-        user_first = query.from_user.first_name or "Kawan"
-        welcome_text = (
-            f"👋 <b>Yokgas Hunter Bot — Menu Utama</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "🤖 Bot terus memantau 24/7 tanpa henti:\n"
-            "• 🎁 <b>Claude Pro 7-Day Guest Pass</b>\n"
-            "• 💎 <b>Google Gemini Pro 18 Bulan</b>\n\n"
-            "Setiap ada link baru, notifikasi akan langsung masuk ke sini!\n\n"
-            "👇 Pilih menu di bawah:"
-        )
+        welcome_text = build_welcome_text(query.from_user.first_name or "Kawan")
         try:
-            await query.edit_message_text(text=welcome_text, parse_mode="HTML", reply_markup=get_main_menu_keyboard())
+            await query.edit_message_text(
+                text=welcome_text,
+                parse_mode="HTML",
+                reply_markup=get_main_menu_keyboard(),
+                disable_web_page_preview=True
+            )
         except Exception:
             pass
 
@@ -308,7 +360,7 @@ async def auto_relay_watcher(app: Application):
 
     print("[RELAY] Batas runtime sesi tercapai. Memulai auto-relay ke GitHub Actions berikutnya...")
     gh_token = os.environ.get("GH_PAT") or os.environ.get("GITHUB_TOKEN")
-    repo = os.environ.get("GITHUB_REPOSITORY", "frelani-mahalyah/claude_hunter")
+    repo = os.environ.get("GITHUB_REPOSITORY", "griyanimes-madari/yok")
 
     if gh_token:
         try:
@@ -323,7 +375,7 @@ async def auto_relay_watcher(app: Application):
     app.stop_running()
 
 async def start_workers(app: Application):
-    """Mulai semua 6 mesin pemantau secara concurrent di event loop."""
+    """Mulai seluruh 7 mesin pemantau Claude secara concurrent di event loop."""
     bot = app.bot
 
     # Daftarkan default admin ID jika ada
@@ -331,7 +383,9 @@ async def start_workers(app: Application):
         db.add_subscriber(DEFAULT_CHAT_ID)
         print(f"[INIT] Admin ID {DEFAULT_CHAT_ID} terdaftar.")
 
-    # Inisialisasi 8 worker (7 Claude + 1 Gemini)
+    print(f"[INIT] Wajib join channel aktif: {REQUIRED_CHANNEL_ID} ({REQUIRED_CHANNEL_URL})")
+
+    # Inisialisasi 7 worker khusus Claude
     workers.append(RedditWorker(bot))
     workers.append(TelegramChannelWorker(bot))
     workers.append(HackerNewsWorker(bot))
@@ -339,7 +393,6 @@ async def start_workers(app: Application):
     workers.append(ClaudeCouponsWorker(bot))
     workers.append(WaybackWorker(bot))
     workers.append(NoteWorker(bot))
-    workers.append(GeminiWorker(bot))
 
     # Jalankan semua worker sebagai task background
     for w in workers:
@@ -349,7 +402,7 @@ async def start_workers(app: Application):
     if os.environ.get("GITHUB_ACTIONS") == "true":
         asyncio.create_task(auto_relay_watcher(app))
 
-    print("[YOKGAS HUNTER READY] Seluruh 8 mesin pemantau (Claude & Gemini) aktif 24 Jam Non-Stop!")
+    print("[YOKGAS HUNTER READY] Seluruh 7 mesin pemantau Claude aktif 24 Jam Non-Stop!")
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
@@ -357,7 +410,7 @@ def main():
         sys.exit(1)
 
     print("=====================================================")
-    print("      YOKGAS HUNTER: CLAUDE & GEMINI 24/7 BOT        ")
+    print("          YOKGAS HUNTER: CLAUDE 24/7 BOT             ")
     print("=====================================================")
 
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).post_init(start_workers).build()
@@ -367,7 +420,6 @@ def main():
     app.add_handler(CommandHandler("menu", cmd_start))
     app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CommandHandler("claude", cmd_history))
-    app.add_handler(CommandHandler("gemini", cmd_gemini))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("test", cmd_test))
 

@@ -1,7 +1,7 @@
 import os
 import sqlite3
 from datetime import datetime
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "claude_referrals.db")
 
@@ -18,7 +18,7 @@ class HunterDatabase:
     def init_db(self):
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            # Table 1: Link Referral yang ditemukan (Claude & AI lainnya)
+            # Table 1: Link Referral Claude yang ditemukan
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS referrals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,17 +33,7 @@ class HunterDatabase:
                 )
             """)
 
-            # Table 2: Link Google Gemini Pro 18 Bulan dari panel Jio
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS gemini_links (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    url TEXT UNIQUE NOT NULL,
-                    mobile_ending TEXT,
-                    discovered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            # Table 3: Daftar Channel Telegram Publik yang dipantau
+            # Table 2: Daftar Channel Telegram Publik yang dipantau
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS monitored_channels (
                     channel_name TEXT PRIMARY KEY,
@@ -51,7 +41,7 @@ class HunterDatabase:
                 )
             """)
 
-            # Table 4: Daftar Penerima Notifikasi Publik (Chat ID Telegram)
+            # Table 3: Daftar Penerima Notifikasi Publik (Chat ID Telegram)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS subscribers (
                     chat_id INTEGER PRIMARY KEY,
@@ -96,67 +86,27 @@ class HunterDatabase:
                 return False
 
     def get_recent_referrals(self, limit: int = 5) -> List[Dict]:
-        """Ambil 5 referral terbaru yang berhasil ditangkap (urut dari terbaru)."""
+        """Ambil referral Claude terbaru yang berhasil ditangkap (urut dari terbaru)."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT id, code, url, source, author, discovered_at, COALESCE(target_name, 'Claude') as target_name
-                FROM referrals 
-                ORDER BY id DESC LIMIT ?
-            """, (limit,))
-            rows = cursor.fetchall()
-            return [dict(row) for row in rows]
-
-    # --- Manajemen Link Google Gemini Pro 18 Bulan ---
-    def is_gemini_seen(self, url: str) -> bool:
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM gemini_links WHERE url = ?", (url.strip(),))
-            return cursor.fetchone() is not None
-
-    def save_gemini_link(self, url: str, mobile_ending: str = "") -> bool:
-        if not url:
-            return False
-        clean_url = url.strip()
-        if self.is_gemini_seen(clean_url):
-            return False
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute("""
-                    INSERT INTO gemini_links (url, mobile_ending, discovered_at)
-                    VALUES (?, ?, ?)
-                """, (clean_url, mobile_ending, now_str))
-                conn.commit()
-                return True
-            except sqlite3.IntegrityError:
-                return False
-
-    def get_recent_gemini_links(self, limit: int = 5) -> List[Dict]:
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, url, mobile_ending, discovered_at
-                FROM gemini_links
+                FROM referrals
                 ORDER BY id DESC LIMIT ?
             """, (limit,))
             rows = cursor.fetchall()
             return [dict(row) for row in rows]
 
     def get_stats(self) -> Dict:
-        """Ambil ringkasan statistik scraper Claude & Gemini."""
+        """Ambil ringkasan statistik scraper Claude."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) as total FROM referrals")
             total_claude = cursor.fetchone()["total"]
 
-            cursor.execute("SELECT COUNT(*) as total FROM gemini_links")
-            total_gemini = cursor.fetchone()["total"]
-
             cursor.execute("""
-                SELECT source, COUNT(*) as count 
-                FROM referrals 
+                SELECT source, COUNT(*) as count
+                FROM referrals
                 GROUP BY source
             """)
             by_source = {row["source"]: row["count"] for row in cursor.fetchall()}
@@ -166,7 +116,6 @@ class HunterDatabase:
 
             return {
                 "total_referrals": total_claude,
-                "total_gemini": total_gemini,
                 "by_source": by_source,
                 "active_subscribers": sub_count
             }
